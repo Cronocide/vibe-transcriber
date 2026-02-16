@@ -132,16 +132,15 @@ cicd_build() {
              --tag="$COMMIT_TAG" \
              --tag="$LATEST_TAG" \
              .
-	if ! __no_req qdev; then
-		qdev image validate "$COMMIT_TAG" || return 1
-	fi
 	echo "Completed Building Software"
 }
 
 cicd_test() {
 	# Run tests on the built software artifact.
 	echo "Testing Software"
-	error "${FUNCNAME[0]} is not implemented"
+	if ! __no_req qdev; then
+		qdev image validate "$COMMIT_TAG" || return 1
+	fi
 	echo "Completed Testing Software"
 }
 

@@ -17,6 +17,7 @@ dependencies = [
   "numpy>=1.24,<3",
   "soundfile>=0.12",
   "tqdm>=4.66",
+  "requests"
 ]
 
 [project.scripts]
