@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -10,7 +11,7 @@ import click
 
 from .audio_utils import SplitResult, split_stereo_to_mono
 from .lrc_writer import write_lrc
-from .whisper_utils import load_model, merge_dialogue, transcribe_file
+from .whisper_utils import REJOIN_GAP_SECONDS, load_model, merge_dialogue, transcribe_file
 
 
 def _default_output_path(input_path: str) -> str:
@@ -40,6 +41,8 @@ def _parse_other_party_from_filename(path: str) -> Optional[str]:
 @click.option("--you-name", type=str, default="You", envvar="YOU_NAME", help="Override name for your channel label")
 @click.option("--other-name", type=str, default=None, envvar="OTHER_NAME", help="Override name parsed from filename for the other party")
 @click.option("--normalize", type=click.Choice(["loudnorm", "dynaudnorm", "none"]), default="none", envvar="NORMALIZE", help="Per-channel normalization")
+@click.option("--rejoin-gap", type=float, default=REJOIN_GAP_SECONDS, envvar="REJOIN_GAP", show_default=True, help="Rejoin consecutive same-speaker lines separated by at most this many seconds")
+@click.option("--debug-segments", "debug_segments", type=str, default=None, envvar="DEBUG_SEGMENTS", help="Write raw per-channel whisper segments and word timings to this JSON path")
 def main(
     input_path: str,
     output_path: Optional[str],
@@ -51,6 +54,8 @@ def main(
     you_name: str,
     other_name: Optional[str],
     normalize: str,
+    rejoin_gap: float,
+    debug_segments: Optional[str],
 ) -> None:
     input_path = os.path.expanduser(input_path)
     if not os.path.exists(input_path):
@@ -88,15 +93,23 @@ def main(
         model = load_model(model_size, device=device, compute_type=compute_type, model_dir=model_dir)
 
         # Transcribe each channel with VAD
+        left_raw: Optional[list] = [] if debug_segments else None
+        right_raw: Optional[list] = [] if debug_segments else None
+
         click.echo(f"Transcribing LEFT channel as '{left_label}' ...")
-        left_segments = transcribe_file(model, left_path)
+        left_segments = transcribe_file(model, left_path, debug_sink=left_raw)
 
         click.echo(f"Transcribing RIGHT channel as '{right_label}' ...")
-        right_segments = transcribe_file(model, right_path)
+        right_segments = transcribe_file(model, right_path, debug_sink=right_raw)
+
+        if debug_segments:
+            with open(debug_segments, "w", encoding="utf-8") as f:
+                json.dump({left_label: left_raw, right_label: right_raw}, f, indent=2)
+            click.echo(f"Wrote raw segment dump: {debug_segments}")
 
         # Merge into linear dialog
         click.echo("Merging dialogue and writing LRC...")
-        merged = merge_dialogue(left_segments, left_label, right_segments, right_label)
+        merged = merge_dialogue(left_segments, left_label, right_segments, right_label, rejoin_gap=rejoin_gap)
 
         # Metadata
         title = os.path.splitext(os.path.basename(input_path))[0]

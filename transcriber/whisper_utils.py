@@ -122,6 +122,12 @@ SILENCE_LOGPROB_MAX = -1.0
 MIN_TURN_SECONDS = 1.0
 MIN_TURN_WORDS = 3
 
+# SPLIT_GAP_SECONDS deliberately over-splits so cross-splitting has fine-grained
+# pieces to work with. A split is only worth keeping when the other party
+# actually spoke in the gap, so consecutive same-speaker fragments with nothing
+# between them are rejoined afterwards.
+REJOIN_GAP_SECONDS = 2.0
+
 
 def _is_probably_silence(no_speech_prob: Optional[float], avg_logprob: Optional[float]) -> bool:
     if no_speech_prob is None or avg_logprob is None:
@@ -135,7 +141,14 @@ def transcribe_file(
     language: Optional[str] = "en",
     beam_size: int = 5,
     vad_filter: bool = True,
+    debug_sink: Optional[List[dict]] = None,
 ) -> List[TranscriptSegment]:
+    """Transcribe one channel.
+
+    ``debug_sink``, when given, collects each raw whisper segment with its word
+    timings before any of this module's splitting or filtering runs, so bad
+    timestamps can be told apart from bad post-processing.
+    """
     segments: List[TranscriptSegment] = []
 
     seg_iter, _info = model.transcribe(
@@ -151,7 +164,28 @@ def transcribe_file(
     )
 
     for seg in seg_iter:  # type: ignore
-        if _is_probably_silence(getattr(seg, "no_speech_prob", None), getattr(seg, "avg_logprob", None)):
+        dropped = _is_probably_silence(getattr(seg, "no_speech_prob", None), getattr(seg, "avg_logprob", None))
+        if debug_sink is not None:
+            debug_sink.append(
+                {
+                    "start": float(getattr(seg, "start", 0.0)),
+                    "end": float(getattr(seg, "end", 0.0)),
+                    "text": (getattr(seg, "text", "") or "").strip(),
+                    "avg_logprob": getattr(seg, "avg_logprob", None),
+                    "no_speech_prob": getattr(seg, "no_speech_prob", None),
+                    "dropped_as_silence": dropped,
+                    "words": [
+                        {
+                            "word": getattr(w, "word", ""),
+                            "start": getattr(w, "start", None),
+                            "end": getattr(w, "end", None),
+                            "probability": getattr(w, "probability", None),
+                        }
+                        for w in (getattr(seg, "words", None) or [])
+                    ],
+                }
+            )
+        if dropped:
             continue
 
         words = getattr(seg, "words", None)
@@ -310,11 +344,36 @@ def _is_real_turn(segment: TranscriptSegment) -> bool:
     return _word_count(segment) >= MIN_TURN_WORDS
 
 
+def _rejoin_same_speaker(
+    segments: List[TranscriptSegment],
+    max_gap: float = REJOIN_GAP_SECONDS,
+) -> List[TranscriptSegment]:
+    """Merge consecutive same-speaker lines that nothing interrupted.
+
+    Expects ``segments`` sorted by start time, so adjacency in the list means
+    the other party said nothing in between.
+    """
+    out: List[TranscriptSegment] = []
+    for seg in segments:
+        prev = out[-1] if out else None
+        if prev is not None and prev.speaker == seg.speaker and (seg.start - prev.end) <= max_gap:
+            out[-1] = replace(
+                prev,
+                end=max(prev.end, seg.end),
+                text=_normalize_text(f"{prev.text} {seg.text}"),
+                words=((prev.words or []) + (seg.words or [])) or None,
+            )
+        else:
+            out.append(seg)
+    return out
+
+
 def merge_dialogue(
     left_segments: Iterable[TranscriptSegment],
     left_speaker: str,
     right_segments: Iterable[TranscriptSegment],
     right_speaker: str,
+    rejoin_gap: float = REJOIN_GAP_SECONDS,
 ) -> List[TranscriptSegment]:
     left_list = [replace(s, speaker=left_speaker) for s in left_segments]
     right_list = [replace(s, speaker=right_speaker) for s in right_segments]
@@ -332,4 +391,4 @@ def merge_dialogue(
 
     # Sort by start time, then end time for stability
     merged.sort(key=lambda s: (s.start, s.end))
-    return merged
+    return _rejoin_same_speaker(merged, max_gap=rejoin_gap)
