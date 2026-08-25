@@ -13,8 +13,16 @@ authors = [
 ]
 dependencies = [
   "faster-whisper==1.0.3",
+  # ctranslate2 is used directly for CUDA device detection in whisper_utils.
   "ctranslate2>=4.0,<5",
-  "click==8.1.7"
+  "click==8.1.7",
+  # faster-whisper 1.0.3 imports numpy, tqdm and requests without declaring
+  # them, and huggingface_hub 1.0 no longer supplies requests transitively.
+  # These are not imported by this project; do not prune them.
+  "numpy>=1.24,<3",
+  "soundfile>=0.12",
+  "tqdm>=4.66",
+  "requests"
 ]
 
 [project.scripts]
