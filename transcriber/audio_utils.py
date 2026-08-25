@@ -3,7 +3,7 @@ import shlex
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Literal
 
 
 @dataclass
@@ -36,7 +36,7 @@ def _build_filter(channel: Literal["FL", "FR"], normalizer: Literal["loudnorm", 
 def split_stereo_to_mono(
     input_path: str,
     sample_rate: int = 16000,
-    normalizer: Literal["loudnorm", "dynaudnorm", "none"] = "loudnorm",
+    normalizer: Literal["loudnorm", "dynaudnorm", "none"] = "none",
 ) -> SplitResult:
     """
     Split a stereo file into two mono PCM WAVs at a given sample rate using the pan filter,

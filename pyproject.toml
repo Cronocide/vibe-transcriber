@@ -13,11 +13,8 @@ authors = [
 ]
 dependencies = [
   "faster-whisper==1.0.3",
-  "click==8.1.7",
-  "numpy>=1.24,<3",
-  "soundfile>=0.12",
-  "tqdm>=4.66",
-  "requests"
+  "ctranslate2>=4.0,<5",
+  "click==8.1.7"
 ]
 
 [project.scripts]

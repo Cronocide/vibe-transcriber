@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass, replace
 from statistics import mean
@@ -32,6 +31,15 @@ _WORDLIKE = re.compile(r"[\w\-]+", re.UNICODE)
 _BRACKETED = re.compile(r"\s*(\[[^\]]+\]|\([^\)]+\))\s*")
 
 
+def _cuda_is_available() -> bool:
+    try:
+        import ctranslate2
+
+        return ctranslate2.get_cuda_device_count() > 0
+    except Exception:
+        return False
+
+
 def load_model(
     model_size: str,
     device: Literal["auto", "cpu", "cuda"] = "auto",
@@ -39,8 +47,9 @@ def load_model(
     model_dir: Optional[str] = None,
 ) -> WhisperModel:
     if device == "auto":
-        # Prefer CUDA if available, else CPU
-        device = "cuda" if os.environ.get("CUDA_VISIBLE_DEVICES") not in (None, "") else "cpu"
+        # Prefer CUDA if the runtime actually reports a device. CUDA_VISIBLE_DEVICES
+        # is normally unset on GPU machines, so it cannot be used to detect one.
+        device = "cuda" if _cuda_is_available() else "cpu"
     if compute_type is None:
         compute_type = "int8_float16" if device == "cuda" else "int8"
     return WhisperModel(
@@ -75,6 +84,24 @@ def _emphasize_bracketed(text: str) -> str:
     return _BRACKETED.sub(repl, text)
 
 
+def _normalize_text(text: str) -> str:
+    """Emphasize asides and collapse whitespace so a segment stays one LRC line."""
+    return " ".join(_emphasize_bracketed(text).split())
+
+
+def _mark_indistinct(text: str) -> str:
+    """Wrap a low-confidence utterance in asterisks.
+
+    Text that already carries *aside* markers is left as-is; wrapping it again
+    yields nested asterisks like ``* *laughter* *``.
+    """
+    if not text:
+        return "*indistinct*"
+    if "*" in text:
+        return text
+    return f"*{text}*"
+
+
 # Tighter VAD to avoid gluing across pauses
 VAD_PARAMS = {
     "threshold": 0.6,
@@ -84,6 +111,22 @@ VAD_PARAMS = {
 
 # Split a segment into multiple if gaps between words exceed this duration
 SPLIT_GAP_SECONDS = 0.40
+
+# A channel that is silent for most of the call still produces the occasional
+# silence-driven hallucination; drop segments the model itself doubts.
+NO_SPEECH_PROB_MAX = 0.6
+SILENCE_LOGPROB_MAX = -1.0
+
+# A short interjection ("mm-hmm", "yeah") should not chop the other party's
+# sentence into separate lines, so only real turns become split boundaries.
+MIN_TURN_SECONDS = 1.0
+MIN_TURN_WORDS = 3
+
+
+def _is_probably_silence(no_speech_prob: Optional[float], avg_logprob: Optional[float]) -> bool:
+    if no_speech_prob is None or avg_logprob is None:
+        return False
+    return no_speech_prob > NO_SPEECH_PROB_MAX and avg_logprob < SILENCE_LOGPROB_MAX
 
 
 def transcribe_file(
@@ -102,9 +145,15 @@ def transcribe_file(
         vad_filter=vad_filter,
         vad_parameters=VAD_PARAMS,
         word_timestamps=True,
+        # Each channel is mostly silence, where carried-over context is the main
+        # driver of runaway repetition loops.
+        condition_on_previous_text=False,
     )
 
     for seg in seg_iter:  # type: ignore
+        if _is_probably_silence(getattr(seg, "no_speech_prob", None), getattr(seg, "avg_logprob", None)):
+            continue
+
         words = getattr(seg, "words", None)
         if words:
             current_words: List[WordToken] = []
@@ -117,7 +166,7 @@ def transcribe_file(
                 start_ts = current_start if current_start is not None else float(getattr(seg, "start", 0.0))
                 end_ts = float(current_words[-1].end if current_words[-1].end is not None else getattr(seg, "end", start_ts))
                 raw_text = "".join(w.word for w in current_words).strip()
-                text = _emphasize_bracketed(raw_text)
+                text = _normalize_text(raw_text)
                 avg_word_prob = None
                 try:
                     probs = [float(w.probability) for w in current_words if w.probability is not None]
@@ -126,7 +175,7 @@ def transcribe_file(
                 except Exception:
                     avg_word_prob = None
                 if _should_mark_indistinct(raw_text, getattr(seg, "avg_logprob", None), avg_word_prob):
-                    text = f"*{text}*" if text else "*indistinct*"
+                    text = _mark_indistinct(text)
                 segments.append(
                     TranscriptSegment(
                         start=float(start_ts),
@@ -156,9 +205,9 @@ def transcribe_file(
         else:
             # Fallback if no word timestamps are present
             raw_text = (getattr(seg, "text", "") or "").strip()
-            text = _emphasize_bracketed(raw_text)
+            text = _normalize_text(raw_text)
             if _should_mark_indistinct(raw_text, getattr(seg, "avg_logprob", None), None):
-                text = f"*{text}*" if text else "*indistinct*"
+                text = _mark_indistinct(text)
             segments.append(
                 TranscriptSegment(
                     start=float(getattr(seg, "start", 0.0)),
@@ -200,12 +249,12 @@ def _split_segment_at_time(segment: TranscriptSegment, boundary_time: float) -> 
 
     parts: List[TranscriptSegment] = []
     if left_words:
-        left_text = "".join(w.word for w in left_words).strip()
+        left_text = _normalize_text("".join(w.word for w in left_words))
         parts.append(
             TranscriptSegment(
                 start=segment.start,
                 end=boundary_time,
-                text=_emphasize_bracketed(left_text) if left_text else "*indistinct*",
+                text=left_text or "*indistinct*",
                 avg_logprob=segment.avg_logprob,
                 no_speech_prob=segment.no_speech_prob,
                 speaker=segment.speaker,
@@ -213,12 +262,12 @@ def _split_segment_at_time(segment: TranscriptSegment, boundary_time: float) -> 
             )
         )
     if right_words:
-        right_text = "".join(w.word for w in right_words).strip()
+        right_text = _normalize_text("".join(w.word for w in right_words))
         parts.append(
             TranscriptSegment(
                 start=boundary_time,
                 end=segment.end,
-                text=_emphasize_bracketed(right_text) if right_text else "*indistinct*",
+                text=right_text or "*indistinct*",
                 avg_logprob=segment.avg_logprob,
                 no_speech_prob=segment.no_speech_prob,
                 speaker=segment.speaker,
@@ -248,6 +297,19 @@ def _split_segments_at_boundaries(segments: List[TranscriptSegment], boundaries:
     return [s for s in result if s.text.strip()]
 
 
+def _word_count(segment: TranscriptSegment) -> int:
+    if segment.words:
+        return len(segment.words)
+    return len(_WORDLIKE.findall(segment.text))
+
+
+def _is_real_turn(segment: TranscriptSegment) -> bool:
+    """Whether a segment is a genuine turn rather than a backchannel."""
+    if (segment.end - segment.start) >= MIN_TURN_SECONDS:
+        return True
+    return _word_count(segment) >= MIN_TURN_WORDS
+
+
 def merge_dialogue(
     left_segments: Iterable[TranscriptSegment],
     left_speaker: str,
@@ -258,8 +320,8 @@ def merge_dialogue(
     right_list = [replace(s, speaker=right_speaker) for s in right_segments]
 
     # Cross-split at each other's start times to avoid gluing text across speaker turns
-    left_boundaries = [s.start for s in right_list]
-    right_boundaries = [s.start for s in left_list]
+    left_boundaries = [s.start for s in right_list if _is_real_turn(s)]
+    right_boundaries = [s.start for s in left_list if _is_real_turn(s)]
 
     left_list = _split_segments_at_boundaries(left_list, left_boundaries)
     right_list = _split_segments_at_boundaries(right_list, right_boundaries)

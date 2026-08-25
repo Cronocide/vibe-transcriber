@@ -16,11 +16,10 @@ Transcribe stereo call recordings (M4A ALAC/AAC) where each party is on a separa
 
 ### Setup
 ```bash
-cd /Users/cronocide/Desktop/call-transcriber-vibe-gpt5
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -U pip
-pip install -r requirements.txt
+pip install .
 ```
 
 ### Usage
@@ -36,7 +35,9 @@ Options:
 - `--output PATH` (default: alongside input, `.lrc` extension)
 - `--model` [tiny|base|small|medium|large-v3|*-en] (default: `medium.en`)
 - `--device` [auto|cpu|cuda] (default: `auto`)
-- `--compute-type` [auto|int8|int8_float16|float16|float32] (default: auto)
+- `--compute-type` [auto|int8|int8_float16|float16|float32] (default: chosen from device)
+- `--model-dir PATH` (default: the huggingface cache; the Docker image sets `/models`)
+- `--normalize` [loudnorm|dynaudnorm|none] (default: `none`)
 - `--other-on` [left|right] (default: `left`): Which channel is the non-you party
 - `--you-name` (default: `You`)
 - `--other-name` (override auto-detected name from filename)
